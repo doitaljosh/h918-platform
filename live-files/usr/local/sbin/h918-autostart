@@ -1,0 +1,198 @@
+#!/bin/sh
+set -eu
+
+STATE=/var/lib/h918-autostart
+GUARD="$STATE/in-progress"
+
+log()
+{
+    echo "H918-AUTOSTART: $*"
+}
+
+fail()
+{
+    log "ERROR: $*"
+    exit 1
+}
+
+find_rproc()
+{
+    for r in /sys/class/remoteproc/remoteproc*; do
+        [ -f "$r/name" ] || continue
+        if [ "$(cat "$r/name")" = "$1" ]; then
+            printf '%s\n' "$r"
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_running()
+{
+    r=$(find_rproc "$1") || fail "$1 not found"
+    [ "$(cat "$r/state")" = running ] ||
+        fail "$1 is not running"
+}
+
+wait_qrtr()
+{
+    service="$1"
+    attempts=0
+
+    while [ "$attempts" -lt 30 ]; do
+        if timeout 3 qrtr-lookup 2>/dev/null |
+            awk -v s="$service" '
+                $1 == s { found=1 }
+                END { exit !found }
+            '
+        then
+            return 0
+        fi
+
+        attempts=$((attempts + 1))
+        sleep 1
+    done
+
+    fail "QRTR service $service not available"
+}
+
+check_interrupts()
+{
+    awk '
+        /q6v5 (fatal|wdog)/ {
+            for (i=2; i<=NF; i++) {
+                if ($i !~ /^[0-9]+$/)
+                    break
+                if ($i != 0)
+                    bad=1
+            }
+        }
+        END { exit bad ? 1 : 0 }
+    ' /proc/interrupts
+}
+
+mkdir -p "$STATE"
+
+if [ -e /etc/h918-disable-subsystems ]; then
+    log "Automatic startup disabled by recovery marker"
+    exit 0
+fi
+
+if [ -e "$GUARD" ]; then
+    log "Previous startup did not complete"
+    log "Automatic startup suppressed for recovery"
+    cat "$GUARD"
+    exit 0
+fi
+
+# Persist the guard before touching remote processors.
+cat /proc/sys/kernel/random/boot_id > "$GUARD"
+date >> "$GUARD"
+sync
+
+log "Beginning controlled subsystem startup"
+
+MM_WAS_ACTIVE=no
+
+if systemctl is-active --quiet ModemManager.service; then
+    MM_WAS_ACTIVE=yes
+    systemctl stop ModemManager.service
+fi
+
+log "Checking modem backing storage"
+/usr/local/sbin/h918-subsystems check-storage
+
+log "Starting DSP and IPC initialization"
+touch /run/h918-allow-h918-dsp
+
+systemctl start h918-dsp.service
+systemctl is-active --quiet h918-dsp.service ||
+    fail "DSP service did not start"
+
+check_running slpi
+check_running adsp
+
+log "SLPI and ADSP running"
+
+sleep 5
+
+log "Starting RMTFS"
+touch /run/h918-allow-rmtfs
+
+systemctl start rmtfs.service
+systemctl is-active --quiet rmtfs.service ||
+    fail "RMTFS failed to start"
+
+wait_qrtr 14
+
+log "RMTFS service available"
+
+sleep 5
+
+if [ -e /etc/h918-enable-ipa ]; then
+    /usr/local/sbin/h918-ipa-startup arm
+fi
+
+log "Preparing MPSS"
+
+MPSS=$(find_rproc 2080000.remoteproc) ||
+    fail "MPSS remote processor not found"
+
+echo disabled > "$MPSS/recovery"
+
+touch /run/h918-allow-h918-modem
+
+sync
+
+log "Starting MPSS modem"
+systemctl start h918-modem.service
+
+systemctl is-active --quiet h918-modem.service ||
+    fail "Modem service did not start"
+
+check_running 2080000.remoteproc
+
+wait_qrtr 2
+wait_qrtr 3
+wait_qrtr 11
+
+log "DMS, NAS and UIM services available"
+
+timeout 20 qmicli -d qrtr://0 \
+    --dms-get-manufacturer
+
+if [ -e /etc/h918-enable-ipa ]; then
+    /usr/local/sbin/h918-ipa-startup ready
+fi
+
+log "Monitoring subsystem stability for 60 seconds"
+
+i=0
+while [ "$i" -lt 6 ]; do
+    sleep 10
+
+    check_running slpi
+    check_running adsp
+    check_running 2080000.remoteproc
+
+    systemctl is-active --quiet rmtfs.service ||
+        fail "RMTFS stopped"
+
+    check_interrupts ||
+        fail "Remote processor fatal/watchdog interrupt detected"
+
+    i=$((i + 1))
+    log "Stability check $i/6 passed"
+done
+
+if [ "$MM_WAS_ACTIVE" = yes ] || [ -e /etc/h918-enable-ipa ]; then
+    log "Restoring ModemManager"
+    systemctl start ModemManager.service
+fi
+
+log "All Qualcomm subsystem startup checks passed"
+
+date > "$STATE/last-success"
+rm -f "$GUARD"
+sync
+

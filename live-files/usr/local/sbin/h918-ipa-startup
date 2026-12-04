@@ -1,0 +1,104 @@
+#!/bin/sh
+set -eu
+
+log()
+{
+    echo "H918-IPA07: $*"
+}
+
+fail()
+{
+    log "ERROR: $*"
+    exit 1
+}
+
+case "${1:-}" in
+
+arm)
+    MPSS=""
+
+    for r in /sys/class/remoteproc/remoteproc*; do
+        [ -f "$r/name" ] || continue
+
+        if [ "$(cat "$r/name")" = "2080000.remoteproc" ]; then
+            MPSS="$r"
+            break
+        fi
+    done
+
+    [ -n "$MPSS" ] ||
+        fail "MPSS remoteproc not found"
+
+    [ "$(cat "$MPSS/state")" = offline ] ||
+        fail "MPSS must be offline"
+
+    [ ! -d /sys/module/h918_ipa_diag ] ||
+        fail "IPA module already loaded; reboot required"
+
+    log "Initializing persistent IPA hardware"
+
+    modprobe rmnet
+
+    modprobe h918_ipa_diag \
+        vote=1 \
+        identify=1 \
+        bam=1 \
+        transport=1 \
+        prepare_core=1 \
+        init_tables=1 \
+        live=1
+
+    dmesg | grep -Fq 'IPA06: ARMED:' ||
+        fail "IPA did not reach ARMED state"
+
+    NET=/sys/class/net/rmnet_ipa0
+
+    [ -d "$NET" ] ||
+        fail "rmnet_ipa0 missing"
+
+    [ "$(cat "$NET/device/version")" = "2.5" ] ||
+        fail "Unexpected IPA version"
+
+    [ "$(cat "$NET/device/modem/tx_endpoint_id")" = 4 ] ||
+        fail "Unexpected TX endpoint"
+
+    [ "$(cat "$NET/device/modem/rx_endpoint_id")" = 5 ] ||
+        fail "Unexpected RX endpoint"
+
+    IPV6=/proc/sys/net/ipv6/conf/rmnet_ipa0/disable_ipv6
+
+    if [ -f "$IPV6" ]; then
+        echo 1 > "$IPV6"
+    fi
+
+
+    log "PASS: IPA armed for modem startup"
+    ;;
+
+ready)
+    log "Waiting for IPA QMI and uC handshake"
+
+    i=0
+
+    while [ "$i" -lt 45 ]; do
+        if dmesg | grep -Fq 'IPA06: READY:'; then
+            ip link set rmnet_ipa0 up || fail "Unable to open IPA network interface"
+            if [ "$(cat /sys/class/net/rmnet_ipa0/carrier)" = 1 ]; then
+                log "PASS: IPA QMI, uC and carrier ready"
+                exit 0
+            fi
+        fi
+
+        sleep 1
+        i=$((i + 1))
+    done
+
+    fail "IPA readiness timeout"
+    ;;
+
+*)
+    echo "Usage: $0 arm|ready"
+    exit 2
+    ;;
+
+esac

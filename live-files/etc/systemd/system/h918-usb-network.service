@@ -1,0 +1,15 @@
+[Unit]
+Description=H918 persistent USB rescue Ethernet address
+After=systemd-udev-trigger.service
+Before=network-pre.target NetworkManager.service sshd.service
+Wants=network-pre.target
+ConditionPathExists=/sys/class/net/usb0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/sh -ec 'ip link set dev usb0 up; ip addr replace 192.168.7.2/24 dev usb0'
+
+[Install]
+WantedBy=multi-user.target

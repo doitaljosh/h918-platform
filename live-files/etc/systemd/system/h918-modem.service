@@ -1,0 +1,16 @@
+[Unit]
+Description=LG H918 Qualcomm MPSS modem
+Requires=h918-dsp.service
+BindsTo=rmtfs.service
+After=h918-dsp.service rmtfs.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/h918-subsystems modem-start
+ExecStop=/usr/local/sbin/h918-subsystems modem-stop
+TimeoutStartSec=150
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

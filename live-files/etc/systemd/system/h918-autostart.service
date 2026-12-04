@@ -1,0 +1,14 @@
+[Unit]
+Description=LG H918 controlled Qualcomm subsystem startup
+After=multi-user.target local-fs.target
+ConditionPathExists=!/etc/h918-disable-subsystems
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/h918-autostart
+RemainAfterExit=yes
+TimeoutStartSec=600
+Restart=no
+StandardOutput=journal
+StandardError=journal
+
